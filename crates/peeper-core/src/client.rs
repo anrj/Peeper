@@ -1,7 +1,8 @@
 use crate::error::{Error, Result};
 use crate::ids::{ChatId, MessageId};
 use crate::model::{
-    Account, Chat, ChatsQuery, Message, MessagesQuery, Page, SentMessage, ServerInfo,
+    Account, Chat, ChatSearchQuery, ChatsQuery, Message, MessagesQuery, Page, SentMessage,
+    ServerInfo,
 };
 use crate::secret::Secret;
 use reqwest::{Method, RequestBuilder, Response};
@@ -90,6 +91,15 @@ impl BeeperClient {
     pub async fn list_chats(&self, query: &ChatsQuery) -> Result<Page<Chat>> {
         self.json(self.request(Method::GET, &["chats"])?.query(query))
             .await
+    }
+
+    /// `GET /v1/chats/search`: filtered chat list (e.g. primary unread chats).
+    pub async fn search_chats(&self, query: &ChatSearchQuery) -> Result<Page<Chat>> {
+        self.json(
+            self.request(Method::GET, &["chats", "search"])?
+                .query(query),
+        )
+        .await
     }
 
     /// `GET /v1/chats/{chatID}`
@@ -332,6 +342,24 @@ mod tests {
         assert_eq!(
             client.ws_url().unwrap().as_str(),
             "ws://127.0.0.1:23380/v1/ws"
+        );
+
+        let search_query = ChatSearchQuery {
+            inbox: Some(crate::model::InboxFilter::Primary),
+            unread_only: Some(true),
+            include_muted: Some(false),
+            limit: Some(200),
+            ..Default::default()
+        };
+        let search = client
+            .request(Method::GET, &["chats", "search"])
+            .unwrap()
+            .query(&search_query)
+            .build()
+            .unwrap();
+        assert_eq!(
+            search.url().as_str(),
+            "http://127.0.0.1:23380/v1/chats/search?inbox=primary&unreadOnly=true&includeMuted=false&limit=200"
         );
     }
 

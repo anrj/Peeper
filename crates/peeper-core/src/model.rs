@@ -115,6 +115,35 @@ pub struct ChatsQuery {
     pub limit: Option<u32>,
 }
 
+/// Inbox filter for `GET /v1/chats/search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InboxFilter {
+    Primary,
+    LowPriority,
+    Archive,
+}
+
+/// Query string for `GET /v1/chats/search`. `None` fields are left out.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSearchQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<Direction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<InboxFilter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_muted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+}
+
 /// Query string for `GET /v1/chats/{chatID}/messages`. `None` fields are left out.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct MessagesQuery {

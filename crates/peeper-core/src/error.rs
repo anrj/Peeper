@@ -27,6 +27,9 @@ pub enum Error {
     #[error("a bearer token is required for this call")]
     MissingToken,
 
+    #[error("not connected to Beeper Server")]
+    NotConnected,
+
     #[error("WebSocket closed")]
     WebSocketClosed,
 

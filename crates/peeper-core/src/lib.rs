@@ -16,6 +16,7 @@ mod live;
 pub mod model;
 mod secret;
 mod setup;
+pub mod store;
 
 pub use client::{BeeperClient, DEFAULT_DESKTOP_URL, DEFAULT_SERVER_URL};
 pub use error::{Error, Result};
@@ -23,6 +24,7 @@ pub use events::{ChangedIds, ChangedMessages, EventStream, WsEvent};
 pub use ids::{ChatId, MessageId, MessageKey, SortKey};
 pub use live::{ConnectionState, EventLoop, LiveEvent};
 pub use secret::Secret;
+pub use store::{CacheConfig, ChatSnapshot, InboxSnapshot, PendingMessage, Store};
 
 #[cfg(test)]
 mod tests {
@@ -40,6 +42,10 @@ mod tests {
         assert_send_sync::<Error>();
         assert_send_sync::<EventLoop>();
         assert_send_sync::<ConnectionState>();
+        assert_send_sync::<Store>();
+        assert_send_sync::<InboxSnapshot>();
+        assert_send_sync::<ChatSnapshot>();
+        assert_send_sync::<PendingMessage>();
 
         let client = BeeperClient::new(DEFAULT_SERVER_URL, None).unwrap();
         let chat = ChatId::new("!c:beeper.local");

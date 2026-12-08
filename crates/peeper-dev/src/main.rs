@@ -14,7 +14,8 @@ use peeper_core::model::{
     ChatsQuery, MessagesQuery, SetupState, SignInResult, VerificationDirection, VerificationState,
 };
 use peeper_core::{
-    BeeperClient, ChatId, DEFAULT_SERVER_URL, EventLoop, LiveEvent, Secret, WsEvent,
+    BeeperClient, ChatId, ChatSnapshot, DEFAULT_SERVER_URL, EventLoop, InboxSnapshot, LiveEvent,
+    Secret, Store, WsEvent,
 };
 use peeper_server::{
     Installed, Paths, ServerState, ServerSupervisor, ensure_installed, stored_token,
@@ -33,6 +34,7 @@ COMMANDS:
   server install   reuse an installed Beeper Server or download it
   server run       install if needed, start it, wait for Ctrl+C, stop it
   setup            start the Server, sign in and verify if needed, list chats, watch
+  inbox [chat_id]  run Store live (prints badge, inbox, and optional open chat)
   info
   accounts
   chats [limit]
@@ -51,6 +53,8 @@ async fn main() -> Result<()> {
         ["server", "install"] => return server_install().await.map(|_| ()),
         ["server", "run"] => return server_run().await,
         ["setup"] => return setup().await,
+        ["inbox"] => return inbox(&base_url, token, None).await,
+        ["inbox", chat] => return inbox(&base_url, token, Some(ChatId::new(*chat))).await,
         _ => {}
     }
     let client = BeeperClient::new(&base_url, token.map(Secret::new))
@@ -512,4 +516,161 @@ async fn watch_clients(clients: watch::Receiver<Option<BeeperClient>>) -> Result
 
     events_loop.shutdown().await;
     Ok(())
+}
+
+async fn inbox(base_url: &str, env_token: Option<String>, open_chat: Option<ChatId>) -> Result<()> {
+    if let Some(token) = env_token {
+        let client = BeeperClient::new(base_url, Some(Secret::new(token)))
+            .with_context(|| format!("BEEPER_URL={base_url}"))?;
+        let (_tx, rx) = watch::channel(Some(client));
+        return run_inbox_store(rx, open_chat).await;
+    }
+
+    let (paths, _installed) = server_install().await?;
+    let supervisor = ServerSupervisor::spawn(paths.clone());
+    println!(
+        "starting Beeper Server (log: {})",
+        paths.log_file().display()
+    );
+
+    let result = async {
+        let base_url = supervisor
+            .wait_running()
+            .await
+            .context("Beeper Server did not start; see its log")?;
+        let token = stored_token(&paths)
+            .context("reading the Server's saved token")?
+            .context("not signed in; run `peeper-dev setup` first")?;
+        if !BeeperClient::new(&base_url, Some(token.clone()))?
+            .token_accepted()
+            .await?
+        {
+            bail!("the Server's saved token was rejected; run `peeper-dev setup` first");
+        }
+        let (_token_tx, token_rx) = watch::channel(Some(token));
+        run_inbox_store(supervisor.clients(token_rx), open_chat).await
+    }
+    .await;
+
+    supervisor.shutdown().await;
+    println!("stopped");
+    result
+}
+
+async fn run_inbox_store(
+    clients: watch::Receiver<Option<BeeperClient>>,
+    open_chat: Option<ChatId>,
+) -> Result<()> {
+    let store = Store::spawn(clients);
+    let mut inbox_rx = store.inbox();
+    let mut chat_rx = match open_chat {
+        Some(chat_id) => Some(store.open_chat(chat_id).await?),
+        None => None,
+    };
+
+    print_inbox_snapshot(&inbox_rx.borrow());
+    if let Some(rx) = &chat_rx {
+        print_chat_snapshot(&rx.borrow());
+    }
+
+    let mut ctrl_c = pin!(tokio::signal::ctrl_c());
+    loop {
+        tokio::select! {
+            _ = &mut ctrl_c => break,
+            changed = inbox_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                print_inbox_snapshot(&inbox_rx.borrow());
+            }
+            changed = async {
+                match &mut chat_rx {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_err() {
+                    break;
+                }
+                if let Some(rx) = &chat_rx {
+                    print_chat_snapshot(&rx.borrow());
+                }
+            }
+        }
+    }
+
+    store.shutdown().await;
+    Ok(())
+}
+
+fn print_inbox_snapshot(snap: &InboxSnapshot) {
+    println!(
+        "\n--- inbox: badge={} chats={} conn={:?} syncing={} ---",
+        snap.total_unread,
+        snap.chats.len(),
+        snap.connection,
+        snap.syncing,
+    );
+    if let Some(err) = &snap.last_error {
+        println!("  error: {err}");
+    }
+    for chat in snap.chats.iter().take(15) {
+        let mut flags = String::new();
+        if chat.is_pinned {
+            flags.push('P');
+        }
+        if chat.is_muted {
+            flags.push('M');
+        }
+        if chat.is_low_priority {
+            flags.push('L');
+        }
+        if chat.is_archived {
+            flags.push('A');
+        }
+        let preview = chat
+            .preview
+            .as_ref()
+            .and_then(|m| m.text.as_deref())
+            .unwrap_or("")
+            .replace('\n', " ");
+        println!(
+            "  [{:>2} {:<4}] {:<10} {:<24} | {preview} ({})",
+            chat.unread_count, flags, chat.network, chat.title, chat.id,
+        );
+    }
+}
+
+fn print_chat_snapshot(snap: &ChatSnapshot) {
+    println!(
+        "\n--- chat {} (messages={}, pending={}, loading={}, has_more={}) ---",
+        snap.chat_id,
+        snap.messages.len(),
+        snap.pending.len(),
+        snap.loading,
+        snap.has_more,
+    );
+    if let Some(err) = &snap.last_error {
+        println!("  error: {err}");
+    }
+    let start = snap.messages.len().saturating_sub(10);
+    for msg in &snap.messages[start..] {
+        let sender = msg.sender_name.as_deref().unwrap_or(&msg.sender_id);
+        let text = msg.text.as_deref().unwrap_or("<non-text>");
+        let reactions = if msg.reactions.is_empty() {
+            String::new()
+        } else {
+            let keys: Vec<&str> = msg
+                .reactions
+                .iter()
+                .map(|r| r.reaction_key.as_str())
+                .collect();
+            format!(" [{}]", keys.join(" "))
+        };
+        println!("  [{}] {sender}: {text}{reactions}", msg.sort_key);
+    }
+    for p in &snap.pending {
+        let status = p.failed.as_deref().unwrap_or("sending...");
+        println!("  [pending:{}] ({status}) {}", p.local_id, p.text);
+    }
 }
