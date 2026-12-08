@@ -8,6 +8,9 @@
 //!    device and compare emojis. Once the server reports `SasReady`, call
 //!    [`setup_sas_confirm`]. Without another device, use [`setup_verify_recovery_key`].
 //!
+//! Another device may start the verification instead; find it with
+//! [`setup_verifications`] and [`setup_verification_accept`] it.
+//!
 //! Progress is also pushed live as `app.state.updated` / `verification.updated` events.
 //!
 //! [`setup_start`]: BeeperClient::setup_start
@@ -16,13 +19,17 @@
 //! [`setup_request_verification`]: BeeperClient::setup_request_verification
 //! [`setup_sas_confirm`]: BeeperClient::setup_sas_confirm
 //! [`setup_verify_recovery_key`]: BeeperClient::setup_verify_recovery_key
+//! [`setup_verifications`]: BeeperClient::setup_verifications
+//! [`setup_verification_accept`]: BeeperClient::setup_verification_accept
 
 use reqwest::Method;
 use serde_json::json;
 
 use crate::client::BeeperClient;
 use crate::error::Result;
-use crate::model::{AppState, SetupStart, SignInResult, VerificationUpdate};
+use crate::model::{
+    AppState, SetupStart, SignInResult, Verification, VerificationList, VerificationUpdate,
+};
 
 impl BeeperClient {
     /// `GET /v1/app/setup`: where setup stands (`NeedsLogin` … `Ready`).
@@ -57,6 +64,36 @@ impl BeeperClient {
     pub async fn setup_request_verification(&self) -> Result<VerificationUpdate> {
         let body = json!({ "purpose": "login" });
         self.post(&["app", "setup", "verifications"], &body).await
+    }
+
+    /// `GET /v1/app/setup/verifications`: open verifications, incoming and outgoing.
+    pub async fn setup_verifications(&self) -> Result<Vec<Verification>> {
+        let list: VerificationList = self.get(&["app", "setup", "verifications"]).await?;
+        Ok(list.items)
+    }
+
+    /// `GET /v1/app/setup/verifications/{id}`
+    pub async fn setup_verification(&self, verification_id: &str) -> Result<VerificationUpdate> {
+        self.get(&["app", "setup", "verifications", verification_id])
+            .await
+    }
+
+    /// `POST /v1/app/setup/verifications/{id}/accept`: accepts one another device started.
+    pub async fn setup_verification_accept(
+        &self,
+        verification_id: &str,
+    ) -> Result<VerificationUpdate> {
+        let path = ["app", "setup", "verifications", verification_id, "accept"];
+        self.json(self.request(Method::POST, &path)?).await
+    }
+
+    /// `POST /v1/app/setup/verifications/{id}/cancel`
+    pub async fn setup_verification_cancel(
+        &self,
+        verification_id: &str,
+    ) -> Result<VerificationUpdate> {
+        let path = ["app", "setup", "verifications", verification_id, "cancel"];
+        self.post(&path, &json!({})).await
     }
 
     /// `POST /v1/app/setup/verifications/{id}/sas/start`: starts the emoji comparison

@@ -5,8 +5,8 @@ use crate::model::{
 };
 use crate::secret::Secret;
 use reqwest::{Method, RequestBuilder, Response};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
 use url::Url;
@@ -65,6 +65,20 @@ impl BeeperClient {
     /// `GET /v1/info`: version and status. Needs no token, so it doubles as a health check.
     pub async fn info(&self) -> Result<ServerInfo> {
         self.get(&["info"]).await
+    }
+
+    /// `POST /oauth/introspect`: whether this server accepts the client's token.
+    pub async fn token_accepted(&self) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Introspection {
+            active: bool,
+        }
+        let token = self.token.as_ref().ok_or(Error::MissingToken)?;
+        let mut url = self.base_url.clone();
+        url.set_path("oauth/introspect");
+        let request = self.http.post(url).form(&[("token", token.expose())]);
+        let introspection: Introspection = self.json(request).await?;
+        Ok(introspection.active)
     }
 
     /// `GET /v1/accounts`: the connected chat networks.

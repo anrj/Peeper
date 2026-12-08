@@ -11,6 +11,9 @@ pub enum Error {
     #[error("unexpected JSON")]
     Json(#[from] serde_json::Error),
 
+    #[error("reading the Server's database failed")]
+    Sqlite(#[from] rusqlite::Error),
+
     #[error("invalid URL")]
     Url(#[from] url::ParseError),
 

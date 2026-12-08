@@ -393,7 +393,7 @@ pub enum SignInResult {
     },
 }
 
-/// The full Beeper account token. Keep it in the Keychain.
+/// The full Beeper account token.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Credentials {
     #[serde(flatten)]
@@ -416,11 +416,22 @@ pub enum VerificationState {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationDirection {
+    Incoming,
+    Outgoing,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Verification {
     pub id: String,
     pub state: VerificationState,
+    /// `Incoming` when another device started it; accept those with `setup_verification_accept`.
+    pub direction: Option<VerificationDirection>,
     /// What can be done next, e.g. `"sas.confirm"`.
     #[serde(default, deserialize_with = "null_as_default")]
     pub available_actions: Vec<String>,
@@ -447,6 +458,11 @@ pub struct Sas {
 pub struct VerificationUpdate {
     pub verification: Option<Verification>,
     pub session: AppState,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct VerificationList {
+    pub items: Vec<Verification>,
 }
 
 #[cfg(test)]

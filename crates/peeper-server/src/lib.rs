@@ -5,12 +5,14 @@
 //! - [`ServerProcess`]: run it as a child of Peeper, on a port Peeper picks.
 //! - [`ServerSupervisor`]: keep it running across crashes with backoff, and
 //!   stop it cleanly on quit.
+//! - [`stored_token`]: the account token the Server saved at sign-in.
 
 mod error;
 mod feed;
 mod install;
 mod process;
 mod supervisor;
+mod token;
 
 use std::path::PathBuf;
 
@@ -19,6 +21,7 @@ pub use feed::{Release, latest_release};
 pub use install::{Installed, ensure_installed, find_installed, install};
 pub use process::ServerProcess;
 pub use supervisor::{ServerState, ServerSupervisor};
+pub use token::stored_token;
 
 /// Where Peeper keeps the Server: its binaries, data, log and pid file.
 #[derive(Debug, Clone)]

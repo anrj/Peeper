@@ -5,15 +5,21 @@
 //! cause chain.
 
 use std::env;
+use std::io::Write as _;
 use std::pin::pin;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
-use peeper_core::model::{ChatsQuery, MessagesQuery};
+use anyhow::{Context, Result, bail};
+use peeper_core::model::{
+    ChatsQuery, MessagesQuery, SetupState, SignInResult, VerificationDirection, VerificationState,
+};
 use peeper_core::{
     BeeperClient, ChatId, DEFAULT_SERVER_URL, EventLoop, LiveEvent, Secret, WsEvent,
 };
-use peeper_server::{Installed, Paths, ServerState, ServerSupervisor, ensure_installed};
-use tokio::sync::watch;
+use peeper_server::{
+    Installed, Paths, ServerState, ServerSupervisor, ensure_installed, stored_token,
+};
+use tokio::sync::{mpsc, watch};
 
 const USAGE: &str = "\
 peeper-dev: try peeper-core against a running Beeper Server or Desktop
@@ -21,13 +27,13 @@ peeper-dev: try peeper-core against a running Beeper Server or Desktop
 ENV:
   BEEPER_URL    defaults to the Peeper server URL (http://127.0.0.1:23380)
   BEEPER_TOKEN  bearer token; every command except `info` needs it
-                (`setup` works without one only before the server is signed in)
+  (`server *` and `setup` use Peeper's own Server and ignore both)
 
 COMMANDS:
   server install   reuse an installed Beeper Server or download it
   server run       install if needed, start it, wait for Ctrl+C, stop it
+  setup            start the Server, sign in and verify if needed, list chats, watch
   info
-  setup
   accounts
   chats [limit]
   messages <chat_id>
@@ -44,6 +50,7 @@ async fn main() -> Result<()> {
     match args.as_slice() {
         ["server", "install"] => return server_install().await.map(|_| ()),
         ["server", "run"] => return server_run().await,
+        ["setup"] => return setup().await,
         _ => {}
     }
     let client = BeeperClient::new(&base_url, token.map(Secret::new))
@@ -51,10 +58,6 @@ async fn main() -> Result<()> {
 
     match args.as_slice() {
         ["info"] => info(&client).await,
-        ["setup"] => {
-            println!("{:#?}", client.setup_state().await?);
-            Ok(())
-        }
         ["accounts"] => accounts(&client).await,
         ["chats"] => chats(&client, 25).await,
         ["chats", limit] => {
@@ -144,6 +147,231 @@ async fn server_run() -> Result<()> {
     Ok(())
 }
 
+async fn setup() -> Result<()> {
+    let (paths, _installed) = server_install().await?;
+    let supervisor = ServerSupervisor::spawn(paths.clone());
+    println!(
+        "starting Beeper Server (log: {})",
+        paths.log_file().display()
+    );
+
+    let result = tokio::select! {
+        result = setup_and_watch(&supervisor, &paths) => result,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    };
+    supervisor.shutdown().await;
+    println!("stopped");
+    result
+}
+
+async fn setup_and_watch(supervisor: &ServerSupervisor, paths: &Paths) -> Result<()> {
+    let base_url = supervisor
+        .wait_running()
+        .await
+        .context("Beeper Server did not start; see its log")?;
+    let mut input = stdin_lines();
+
+    let token = match stored_token(paths).context("reading the Server's saved token")? {
+        Some(token)
+            if BeeperClient::new(&base_url, Some(token.clone()))?
+                .token_accepted()
+                .await? =>
+        {
+            println!("signed in (token saved by the Server)");
+            token
+        }
+        Some(_) => {
+            println!("the Server's saved token was rejected; signing in again");
+            sign_in(&base_url, paths, &mut input).await?
+        }
+        None => sign_in(&base_url, paths, &mut input).await?,
+    };
+    let client = BeeperClient::new(&base_url, Some(token.clone()))?;
+    finish_setup(&client, &mut input).await?;
+
+    chats(&client, 10).await?;
+    let (_token_tx, token_rx) = watch::channel(Some(token));
+    watch_clients(supervisor.clients(token_rx)).await
+}
+
+async fn sign_in(
+    base_url: &str,
+    paths: &Paths,
+    input: &mut mpsc::UnboundedReceiver<String>,
+) -> Result<Secret> {
+    let client = BeeperClient::new(base_url, None)?;
+    let start = client.setup_start().await?;
+    let email = prompt(input, "Beeper email: ").await?;
+    client
+        .setup_send_email(&start.setup_request_id, &email)
+        .await?;
+    let code = prompt(input, "code from the email: ").await?;
+    let credentials = match client
+        .setup_submit_code(&start.setup_request_id, &code)
+        .await?
+    {
+        SignInResult::SignedIn { matrix, .. } => matrix,
+        SignInResult::RegistrationRequired { .. } => {
+            bail!("no Beeper account for this email; create one in a Beeper app first")
+        }
+    };
+    println!("signed in as {}", credentials.identity.user_id);
+
+    // Peeper relies on the Server saving this token; check that it does.
+    let saved = stored_token(paths)?;
+    let same = saved
+        .as_ref()
+        .map(|saved| saved.expose() == credentials.access_token.expose());
+    println!("Server saved the same token: {same:?}");
+    Ok(credentials.access_token)
+}
+
+/// Drives `/v1/app/setup` from signed in to `Ready`.
+async fn finish_setup(
+    client: &BeeperClient,
+    input: &mut mpsc::UnboundedReceiver<String>,
+) -> Result<()> {
+    let mut last = None;
+    // Secrets arrive from the other device after verifying; ask for the
+    // recovery key only if they don't come.
+    let mut verified_at = None;
+    loop {
+        let state = client.setup_state().await?.state;
+        if last.as_ref() != Some(&state) {
+            println!("setup: {state:?}");
+        }
+        match state {
+            SetupState::Ready => return Ok(()),
+            SetupState::NeedsVerification => {
+                verify(client, input).await?;
+                verified_at = Some(tokio::time::Instant::now());
+            }
+            SetupState::NeedsSecrets => match verified_at {
+                Some(at) if at.elapsed() < Duration::from_secs(30) => {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Some(_) => {
+                    let key = prompt(input, "secrets didn't arrive; recovery key: ").await?;
+                    client.setup_verify_recovery_key(&key).await?;
+                    verified_at = None;
+                }
+                None => {
+                    verify(client, input).await?;
+                    verified_at = Some(tokio::time::Instant::now());
+                }
+            },
+            SetupState::NeedsCrossSigningSetup => {
+                bail!("set up encryption in a Beeper app first, then rerun")
+            }
+            SetupState::NeedsLogin => bail!("the Server signed out during setup"),
+            SetupState::Initializing | SetupState::NeedsFirstSync | SetupState::Unknown => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        last = Some(state);
+    }
+}
+
+async fn verify(client: &BeeperClient, input: &mut mpsc::UnboundedReceiver<String>) -> Result<()> {
+    let choice = prompt(
+        input,
+        "verify with [e]mojis on another device or a [r]ecovery key? ",
+    )
+    .await?;
+    if choice.to_lowercase().starts_with('r') {
+        let key = prompt(input, "recovery key: ").await?;
+        client.setup_verify_recovery_key(&key).await?;
+        return Ok(());
+    }
+
+    let incoming = client.setup_verifications().await?.into_iter().find(|v| {
+        v.direction == Some(VerificationDirection::Incoming)
+            && v.available_actions.iter().any(|a| a == "accept")
+    });
+    let update = if let Some(incoming) = incoming {
+        println!("accepting the request from your other device");
+        client.setup_verification_accept(&incoming.id).await?
+    } else {
+        println!("accept the verification request in Beeper on another device");
+        client.setup_request_verification().await?
+    };
+    let id = update
+        .verification
+        .context("the Server started no verification")?
+        .id;
+
+    let result = compare_emojis(client, &id, input).await;
+    if result.is_err() {
+        let _ = client.setup_verification_cancel(&id).await;
+    }
+    result
+}
+
+async fn compare_emojis(
+    client: &BeeperClient,
+    id: &str,
+    input: &mut mpsc::UnboundedReceiver<String>,
+) -> Result<()> {
+    let (mut started, mut confirmed) = (false, false);
+    loop {
+        let update = client.setup_verification(id).await?;
+        if update.session.state != SetupState::NeedsVerification {
+            return Ok(());
+        }
+        let verification = update
+            .verification
+            .context("the verification disappeared")?;
+        let can = |action: &str| verification.available_actions.iter().any(|a| a == action);
+        match verification.state {
+            VerificationState::Ready if !started && can("sas.start") => {
+                client.setup_sas_start(id).await?;
+                started = true;
+            }
+            VerificationState::SasReady if !confirmed && can("sas.confirm") => {
+                let sas = verification.sas.context("no emojis to compare")?;
+                println!("emojis: {}", sas.emojis);
+                if let Some(decimals) = sas.decimals {
+                    println!("numbers: {decimals}");
+                }
+                let answer = prompt(input, "same on the other device? [y/N] ").await?;
+                if !answer.eq_ignore_ascii_case("y") {
+                    bail!("the emojis did not match");
+                }
+                client.setup_sas_confirm(id).await?;
+                confirmed = true;
+                println!("confirmed; waiting for the other device");
+            }
+            VerificationState::Done => return Ok(()),
+            VerificationState::Cancelled | VerificationState::Error => {
+                bail!("verification ended: {:?}", verification.state)
+            }
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Lines from stdin, read on a plain thread: tokio's stdin would keep the
+/// runtime from shutting down while a read is pending.
+fn stdin_lines() -> mpsc::UnboundedReceiver<String> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line.trim().to_owned()).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+async fn prompt(input: &mut mpsc::UnboundedReceiver<String>, question: &str) -> Result<String> {
+    print!("{question}");
+    std::io::stdout().flush()?;
+    input.recv().await.context("stdin closed")
+}
+
 async fn info(client: &BeeperClient) -> Result<()> {
     let info = client.info().await?;
     println!(
@@ -221,7 +449,11 @@ async fn send(client: &BeeperClient, chat: &ChatId, text: &str) -> Result<()> {
 async fn watch(client: &BeeperClient) -> Result<()> {
     println!("connecting to {} (Ctrl+C to stop)", client.ws_url()?);
     let (_tx, rx) = watch::channel(Some(client.clone()));
-    let (events_loop, mut events) = EventLoop::spawn(rx);
+    watch_clients(rx).await
+}
+
+async fn watch_clients(clients: watch::Receiver<Option<BeeperClient>>) -> Result<()> {
+    let (events_loop, mut events) = EventLoop::spawn(clients.clone());
     let mut state = events_loop.state();
     let mut ctrl_c = pin!(tokio::signal::ctrl_c());
 
@@ -253,6 +485,7 @@ async fn watch(client: &BeeperClient) -> Result<()> {
                     // Chat events only carry IDs, so fetch the chat to see what changed.
                     LiveEvent::Event(ev) => match *ev {
                         WsEvent::ChatUpserted(changed) => {
+                            let Some(client) = clients.borrow().clone() else { continue };
                             let chat = client
                                 .get_chat(&changed.chat_id)
                                 .await
