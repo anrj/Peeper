@@ -41,4 +41,7 @@ pub enum Error {
 
     #[error("Beeper Server did not get ready in time; see the log")]
     StartTimeout,
+
+    #[error("Beeper Server start was cancelled")]
+    Cancelled,
 }

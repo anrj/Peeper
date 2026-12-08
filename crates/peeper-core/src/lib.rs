@@ -2,7 +2,8 @@
 //! Beeper Server (headless) and Beeper Desktop.
 //!
 //! - [`BeeperClient`]: HTTP calls (`/v1/*`), including first-run setup.
-//! - [`EventStream`]: live updates from `/v1/ws`.
+//! - [`EventStream`]: raw `/v1/ws` connection.
+//! - [`EventLoop`]: reconnecting `/v1/ws` loop with heartbeats and gap detection.
 //! - [`model`]: the JSON types those return.
 //! - [`ChatId`], [`MessageId`], [`SortKey`], [`MessageKey`]: typed IDs.
 //! - [`Secret`]: the token, hidden from `Debug` output.
@@ -11,6 +12,7 @@ mod client;
 mod error;
 mod events;
 mod ids;
+mod live;
 pub mod model;
 mod secret;
 mod setup;
@@ -19,6 +21,7 @@ pub use client::{BeeperClient, DEFAULT_DESKTOP_URL, DEFAULT_SERVER_URL};
 pub use error::{Error, Result};
 pub use events::{ChangedIds, ChangedMessages, EventStream, WsEvent};
 pub use ids::{ChatId, MessageId, MessageKey, SortKey};
+pub use live::{ConnectionState, EventLoop, LiveEvent};
 pub use secret::Secret;
 
 #[cfg(test)]
@@ -35,6 +38,8 @@ mod tests {
 
         assert_send_sync::<BeeperClient>();
         assert_send_sync::<Error>();
+        assert_send_sync::<EventLoop>();
+        assert_send_sync::<ConnectionState>();
 
         let client = BeeperClient::new(DEFAULT_SERVER_URL, None).unwrap();
         let chat = ChatId::new("!c:beeper.local");

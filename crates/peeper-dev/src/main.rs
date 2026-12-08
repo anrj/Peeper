@@ -5,11 +5,15 @@
 //! cause chain.
 
 use std::env;
+use std::pin::pin;
 
 use anyhow::{Context, Result};
 use peeper_core::model::{ChatsQuery, MessagesQuery};
-use peeper_core::{BeeperClient, ChatId, DEFAULT_SERVER_URL, EventStream, Secret, WsEvent};
-use peeper_server::{Installed, Paths, ServerProcess, ensure_installed};
+use peeper_core::{
+    BeeperClient, ChatId, DEFAULT_SERVER_URL, EventLoop, LiveEvent, Secret, WsEvent,
+};
+use peeper_server::{Installed, Paths, ServerState, ServerSupervisor, ensure_installed};
+use tokio::sync::watch;
 
 const USAGE: &str = "\
 peeper-dev: try peeper-core against a running Beeper Server or Desktop
@@ -93,19 +97,49 @@ async fn server_install() -> Result<(Paths, Installed)> {
 }
 
 async fn server_run() -> Result<()> {
-    let (paths, installed) = server_install().await?;
-    let server = ServerProcess::start(&installed, &paths)
-        .await
-        .with_context(|| {
-            format!(
-                "starting Beeper Server (log: {})",
-                paths.log_file().display()
-            )
-        })?;
-    println!("running at {} (Ctrl+C to stop)", server.base_url());
-    println!("setup: {:?}", server.client(None)?.setup_state().await?);
-    tokio::signal::ctrl_c().await?;
-    server.shutdown().await?;
+    let (paths, _installed) = server_install().await?;
+    let supervisor = ServerSupervisor::spawn(paths.clone());
+    let mut state = supervisor.state();
+    let mut ctrl_c = pin!(tokio::signal::ctrl_c());
+    println!(
+        "supervising Beeper Server (Ctrl+C to stop, log: {})",
+        paths.log_file().display()
+    );
+
+    loop {
+        let current = state.borrow_and_update().clone();
+        match current {
+            ServerState::Starting => println!("server: starting..."),
+            ServerState::Running { base_url } => {
+                println!("server: running at {base_url}");
+                if let Ok(client) = BeeperClient::new(&base_url, None)
+                    && let Ok(setup) = client.setup_state().await
+                {
+                    println!("setup: {setup:?}");
+                }
+            }
+            ServerState::Retrying {
+                attempt,
+                retry_in,
+                last_error,
+            } => {
+                println!("server: {last_error}; retry #{attempt} in {retry_in:?}");
+            }
+            ServerState::Failed { error } => println!("server: failed: {error}"),
+            ServerState::Stopped => break,
+        }
+
+        tokio::select! {
+            _ = &mut ctrl_c => break,
+            changed = state.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    supervisor.shutdown().await;
     println!("stopped");
     Ok(())
 }
@@ -185,35 +219,64 @@ async fn send(client: &BeeperClient, chat: &ChatId, text: &str) -> Result<()> {
 }
 
 async fn watch(client: &BeeperClient) -> Result<()> {
-    println!("connecting to {} ...", client.ws_url()?);
-    let mut events = EventStream::connect(client)
-        .await
-        .context("connecting to the event stream")?;
-    println!("subscribed to all chats (Ctrl+C to stop)");
+    println!("connecting to {} (Ctrl+C to stop)", client.ws_url()?);
+    let (_tx, rx) = watch::channel(Some(client.clone()));
+    let (events_loop, mut events) = EventLoop::spawn(rx);
+    let mut state = events_loop.state();
+    let mut ctrl_c = pin!(tokio::signal::ctrl_c());
 
-    while let Some(event) = events.next_event().await? {
-        match event {
-            // Chat events only carry IDs, so fetch the chat to see what changed.
-            WsEvent::ChatUpserted(changed) => {
-                let chat = client
-                    .get_chat(&changed.chat_id)
-                    .await
-                    .with_context(|| format!("fetching chat {}", changed.chat_id))?;
-                println!(
-                    "seq={} chat upserted: {} (unread {})",
-                    changed.seq, chat.title, chat.unread_count
-                );
+    loop {
+        tokio::select! {
+            _ = &mut ctrl_c => break,
+            changed = state.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                println!("state: {:?}", *state.borrow());
             }
-            WsEvent::MessageUpserted(change) => {
-                for msg in change.entries {
-                    println!(
-                        "seq={} message upserted in {}: sortKey={}",
-                        change.seq, change.chat_id, msg.sort_key
-                    );
+            item = events.recv() => {
+                let Some(item) = item else { break };
+                match item {
+                    LiveEvent::Connected { reconnected } => {
+                        println!(
+                            "{}",
+                            if reconnected {
+                                "reconnected (resync needed)"
+                            } else {
+                                "connected and subscribed"
+                            }
+                        );
+                    }
+                    LiveEvent::GapDetected { expected, got } => {
+                        println!("seq gap: expected {expected}, got {got} (resync needed)");
+                    }
+                    // Chat events only carry IDs, so fetch the chat to see what changed.
+                    LiveEvent::Event(ev) => match *ev {
+                        WsEvent::ChatUpserted(changed) => {
+                            let chat = client
+                                .get_chat(&changed.chat_id)
+                                .await
+                                .with_context(|| format!("fetching chat {}", changed.chat_id))?;
+                            println!(
+                                "seq={} chat upserted: {} (unread {})",
+                                changed.seq, chat.title, chat.unread_count
+                            );
+                        }
+                        WsEvent::MessageUpserted(change) => {
+                            for msg in change.entries {
+                                println!(
+                                    "seq={} message upserted in {}: sortKey={}",
+                                    change.seq, change.chat_id, msg.sort_key
+                                );
+                            }
+                        }
+                        other => println!("{other:?}"),
+                    },
                 }
             }
-            other => println!("{other:?}"),
         }
     }
+
+    events_loop.shutdown().await;
     Ok(())
 }

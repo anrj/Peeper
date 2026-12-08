@@ -59,6 +59,21 @@ pub enum WsEvent {
     Unknown,
 }
 
+pub(crate) enum WsSignal {
+    /// `seq` comes from the frame itself: the Server numbers every event it
+    /// sends (`app.state.updated` too), not only the chat and message ones.
+    Event {
+        seq: Option<u64>,
+        event: Box<WsEvent>,
+    },
+    Pong,
+}
+
+#[derive(Deserialize)]
+struct Envelope {
+    seq: Option<u64>,
+}
+
 /// Messages that were added or changed, all in one chat.
 #[derive(Debug, Deserialize)]
 pub struct ChangedMessages {
@@ -134,10 +149,36 @@ impl EventStream {
 
     /// The next event, or `None` once the server closes the connection.
     pub async fn next_event(&mut self) -> Result<Option<WsEvent>> {
+        while let Some(signal) = self.next_signal().await? {
+            if let WsSignal::Event { event, .. } = signal {
+                return Ok(Some(*event));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn send_ping(&mut self) -> Result<()> {
+        self.socket
+            .send(Frame::Ping(tokio_tungstenite::tungstenite::Bytes::new()))
+            .await
+            .map_err(Box::new)?;
+        Ok(())
+    }
+
+    /// Reads the next decoded event or `Pong` frame. Cancellation-safe.
+    pub(crate) async fn next_signal(&mut self) -> Result<Option<WsSignal>> {
         while let Some(frame) = self.socket.next().await {
-            // Only text frames carry events. tungstenite answers pings by itself.
-            if let Frame::Text(text) = frame.map_err(Box::new)? {
-                return Ok(Some(serde_json::from_str(text.as_str())?));
+            // tungstenite answers incoming pings automatically.
+            match frame.map_err(Box::new)? {
+                Frame::Text(text) => {
+                    let text = text.as_str();
+                    let seq = serde_json::from_str::<Envelope>(text)?.seq;
+                    let event = Box::new(serde_json::from_str(text)?);
+                    return Ok(Some(WsSignal::Event { seq, event }));
+                }
+                Frame::Pong(_) => return Ok(Some(WsSignal::Pong)),
+                Frame::Close(_) => return Ok(None),
+                Frame::Ping(_) | Frame::Binary(_) | Frame::Frame(_) => {}
             }
         }
         Ok(None)

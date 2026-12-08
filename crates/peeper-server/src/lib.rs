@@ -3,11 +3,14 @@
 //! - [`ensure_installed`]: reuse the Server Peeper downloaded before, or
 //!   download it from Beeper's update feed.
 //! - [`ServerProcess`]: run it as a child of Peeper, on a port Peeper picks.
+//! - [`ServerSupervisor`]: keep it running across crashes with backoff, and
+//!   stop it cleanly on quit.
 
 mod error;
 mod feed;
 mod install;
 mod process;
+mod supervisor;
 
 use std::path::PathBuf;
 
@@ -15,6 +18,7 @@ pub use error::{Error, Result};
 pub use feed::{Release, latest_release};
 pub use install::{Installed, ensure_installed, find_installed, install};
 pub use process::ServerProcess;
+pub use supervisor::{ServerState, ServerSupervisor};
 
 /// Where Peeper keeps the Server: its binaries, data, log and pid file.
 #[derive(Debug, Clone)]

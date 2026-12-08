@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::pin::{Pin, pin};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -31,14 +32,25 @@ pub struct ServerProcess {
 impl ServerProcess {
     /// Starts the Server on a free local port and waits until its API answers.
     pub async fn start(installed: &Installed, paths: &Paths) -> Result<Self> {
+        Self::start_until(installed, paths, std::future::pending()).await
+    }
+
+    /// Like [`start`](Self::start), but gives up with [`Error::Cancelled`] once
+    /// `cancel` completes. The half-started Server gets SIGTERM, not SIGKILL.
+    pub async fn start_until(
+        installed: &Installed,
+        paths: &Paths,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Self> {
         fs::create_dir_all(paths.data_dir()).await?;
         // Two Servers on one data dir would corrupt it.
         stop_leftover(paths).await;
 
+        let mut cancel = pin!(cancel);
         let mut attempt = 1;
         loop {
             // The port can be taken before the Server binds it; it then exits and we retry.
-            match spawn(installed, paths, free_port()?).await {
+            match spawn(installed, paths, free_port()?, cancel.as_mut()).await {
                 Err(Error::ExitedEarly(_)) if attempt < START_ATTEMPTS => attempt += 1,
                 result => return result,
             }
@@ -53,20 +65,40 @@ impl ServerProcess {
         BeeperClient::new(&self.base_url, token)
     }
 
+    /// Waits for the Server to exit on its own (e.g. a crash).
+    ///
+    /// Cancellation-safe: dropping the future leaves the child running.
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
+        let _ = fs::remove_file(&self.pid_file).await;
+        Ok(status)
+    }
+
     /// SIGTERM, then SIGKILL if it hasn't exited after a few seconds.
     pub async fn shutdown(mut self) -> Result<()> {
-        if let Some(pid) = self.child.id() {
-            signal(pid_t(pid), libc::SIGTERM);
-            if timeout(STOP_TIMEOUT, self.child.wait()).await.is_err() {
-                self.child.kill().await?;
-            }
-        }
+        terminate(&mut self.child).await?;
         let _ = fs::remove_file(&self.pid_file).await;
         Ok(())
     }
 }
 
-async fn spawn(installed: &Installed, paths: &Paths, port: u16) -> Result<ServerProcess> {
+/// SIGTERM, then SIGKILL after [`STOP_TIMEOUT`]. Returns once the child has exited.
+async fn terminate(child: &mut Child) -> std::io::Result<()> {
+    if let Some(pid) = child.id() {
+        signal(pid_t(pid), libc::SIGTERM);
+        if timeout(STOP_TIMEOUT, child.wait()).await.is_err() {
+            child.kill().await?;
+        }
+    }
+    Ok(())
+}
+
+async fn spawn<C: Future<Output = ()>>(
+    installed: &Installed,
+    paths: &Paths,
+    port: u16,
+    cancel: Pin<&mut C>,
+) -> Result<ServerProcess> {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -91,7 +123,14 @@ async fn spawn(installed: &Installed, paths: &Paths, port: u16) -> Result<Server
     let mut reader = BufReader::new(stdout);
     let mut log = fs::File::from_std(log);
 
-    let ready = timeout(READY_TIMEOUT, wait_for_ready(&mut reader, &mut log)).await;
+    let ready = tokio::select! {
+        ready = timeout(READY_TIMEOUT, wait_for_ready(&mut reader, &mut log)) => ready,
+        () = cancel => {
+            terminate(&mut child).await?;
+            let _ = fs::remove_file(&pid_file).await;
+            return Err(Error::Cancelled);
+        }
+    };
     match ready {
         Ok(Ok(Some(base_url))) => {
             // Keep draining stdout, or the Server blocks once the pipe fills.
