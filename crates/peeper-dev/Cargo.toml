@@ -8,7 +8,9 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 peeper-core.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+peeper-server.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 
 [lints]
 workspace = true

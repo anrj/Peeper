@@ -9,6 +9,7 @@ use std::env;
 use anyhow::{Context, Result};
 use peeper_core::model::{ChatsQuery, MessagesQuery};
 use peeper_core::{BeeperClient, ChatId, DEFAULT_SERVER_URL, EventStream, Secret, WsEvent};
+use peeper_server::{Installed, Paths, ServerProcess, ensure_installed};
 
 const USAGE: &str = "\
 peeper-dev: try peeper-core against a running Beeper Server or Desktop
@@ -19,6 +20,8 @@ ENV:
                 (`setup` works without one only before the server is signed in)
 
 COMMANDS:
+  server install   reuse an installed Beeper Server or download it
+  server run       install if needed, start it, wait for Ctrl+C, stop it
   info
   setup
   accounts
@@ -34,6 +37,11 @@ async fn main() -> Result<()> {
 
     let base_url = env::var("BEEPER_URL").unwrap_or_else(|_| DEFAULT_SERVER_URL.to_owned());
     let token = env::var("BEEPER_TOKEN").ok().filter(|t| !t.is_empty());
+    match args.as_slice() {
+        ["server", "install"] => return server_install().await.map(|_| ()),
+        ["server", "run"] => return server_run().await,
+        _ => {}
+    }
     let client = BeeperClient::new(&base_url, token.map(Secret::new))
         .with_context(|| format!("BEEPER_URL={base_url}"))?;
 
@@ -59,6 +67,47 @@ async fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+async fn server_install() -> Result<(Paths, Installed)> {
+    let paths = Paths::default_location()?;
+    let http = reqwest::Client::new();
+    let mut last_percent = None;
+    let installed = ensure_installed(&http, &paths, |done, total| {
+        if let Some(total) = total.filter(|&t| t > 0) {
+            let percent = done * 100 / total;
+            if last_percent != Some(percent) && percent % 10 == 0 {
+                println!("downloading Beeper Server: {percent}%");
+                last_percent = Some(percent);
+            }
+        }
+    })
+    .await
+    .context("installing Beeper Server")?;
+    println!(
+        "Beeper Server {} at {}",
+        installed.version,
+        installed.executable.display()
+    );
+    Ok((paths, installed))
+}
+
+async fn server_run() -> Result<()> {
+    let (paths, installed) = server_install().await?;
+    let server = ServerProcess::start(&installed, &paths)
+        .await
+        .with_context(|| {
+            format!(
+                "starting Beeper Server (log: {})",
+                paths.log_file().display()
+            )
+        })?;
+    println!("running at {} (Ctrl+C to stop)", server.base_url());
+    println!("setup: {:?}", server.client(None)?.setup_state().await?);
+    tokio::signal::ctrl_c().await?;
+    server.shutdown().await?;
+    println!("stopped");
+    Ok(())
 }
 
 async fn info(client: &BeeperClient) -> Result<()> {
