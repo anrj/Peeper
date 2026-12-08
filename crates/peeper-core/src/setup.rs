@@ -98,6 +98,11 @@ impl BeeperClient {
 
     /// `POST /v1/app/setup/verifications/{id}/sas/start`: starts the emoji comparison
     /// from this side. Not needed when the other device starts it.
+    ///
+    /// If the other device starts SAS right before this call lands (e.g. Beeper
+    /// Mobile starts SAS immediately on approve), the server returns a 500
+    /// `not in ready state` error; treat that as already started and keep
+    /// waiting for `sas.confirm`.
     pub async fn setup_sas_start(&self, verification_id: &str) -> Result<VerificationUpdate> {
         let path = [
             "app",

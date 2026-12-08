@@ -317,6 +317,7 @@ async fn compare_emojis(
     input: &mut mpsc::UnboundedReceiver<String>,
 ) -> Result<()> {
     let (mut started, mut confirmed) = (false, false);
+    let mut last_state = None;
     loop {
         let update = client.setup_verification(id).await?;
         if update.session.state != SetupState::NeedsVerification {
@@ -325,25 +326,42 @@ async fn compare_emojis(
         let verification = update
             .verification
             .context("the verification disappeared")?;
+        if last_state.as_ref() != Some(&verification.state) {
+            println!("verification: {:?}", verification.state);
+            last_state = Some(verification.state.clone());
+        }
         let can = |action: &str| verification.available_actions.iter().any(|a| a == action);
+
+        if !confirmed && can("sas.confirm") && verification.sas.is_some() {
+            let sas = verification.sas.context("no emojis to compare")?;
+            println!("emojis: {}", sas.emojis);
+            if let Some(decimals) = sas.decimals {
+                println!("numbers: {decimals}");
+            }
+            let answer = prompt(input, "same on the other device? [y/N] ").await?;
+            if !answer.eq_ignore_ascii_case("y") {
+                bail!("the emojis did not match");
+            }
+            client.setup_sas_confirm(id).await?;
+            confirmed = true;
+            println!("confirmed; waiting for the other device");
+            continue;
+        }
+
         match verification.state {
             VerificationState::Ready if !started && can("sas.start") => {
-                client.setup_sas_start(id).await?;
                 started = true;
-            }
-            VerificationState::SasReady if !confirmed && can("sas.confirm") => {
-                let sas = verification.sas.context("no emojis to compare")?;
-                println!("emojis: {}", sas.emojis);
-                if let Some(decimals) = sas.decimals {
-                    println!("numbers: {decimals}");
+                match client.setup_sas_start(id).await {
+                    Ok(_) => continue,
+                    // The other device (e.g. Beeper Mobile) often starts SAS
+                    // immediately on approve; if it beat us, keep polling.
+                    Err(peeper_core::Error::Api { message, .. })
+                        if message.contains("not in ready state") =>
+                    {
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
                 }
-                let answer = prompt(input, "same on the other device? [y/N] ").await?;
-                if !answer.eq_ignore_ascii_case("y") {
-                    bail!("the emojis did not match");
-                }
-                client.setup_sas_confirm(id).await?;
-                confirmed = true;
-                println!("confirmed; waiting for the other device");
             }
             VerificationState::Done => return Ok(()),
             VerificationState::Cancelled | VerificationState::Error => {
