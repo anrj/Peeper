@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::events::{ChangedIds, ChangedMessages, WsEvent};
 use crate::ids::{ChatId, MessageId, SortKey};
 use crate::live::ConnectionState;
-use crate::model::{AppState, Chat, Message, Page, Reaction, SentMessage};
+use crate::model::{AppState, Chat, Message, Page, Reaction, SentMessage, SetupState};
 
 /// Default number of recently opened chats kept in memory.
 pub const DEFAULT_MAX_CACHED_CHATS: usize = 15;
@@ -114,6 +114,8 @@ impl ChatSnapshot {
 pub(crate) struct StateEffects {
     /// Inbox snapshot changed and should be published.
     pub inbox_changed: bool,
+    /// A full resync should run (e.g. server transitioned from `Initializing` to `Ready`).
+    pub resync_needed: bool,
     /// Chats whose [`ChatSnapshot`] changed and should be published.
     pub changed_chats: Vec<ChatId>,
     /// Chats that need a follow-up `get_chat` call (e.g. `chat.upserted`).
@@ -648,8 +650,23 @@ impl StoreState {
                 self.handle_message_deleted(&change, &mut effects);
             }
             WsEvent::AppStateUpdated { app_state } => {
+                let was_ready = self
+                    .app_state
+                    .as_ref()
+                    .is_some_and(|prev| prev.state == SetupState::Ready);
+                let is_ready = app_state.state == SetupState::Ready;
+                let had_prior = self.app_state.is_some();
                 self.app_state = Some(app_state);
                 effects.inbox_changed = true;
+                // Cold startup goes Initializing -> Ready (and first-run goes
+                // NeedsFirstSync -> Ready); initial resync may have run before
+                // chats were loaded, so resync on transitioning into Ready.
+                if !was_ready
+                    && is_ready
+                    && (had_prior || (!self.syncing && self.chats.is_empty()))
+                {
+                    effects.resync_needed = true;
+                }
             }
             WsEvent::Ready {}
             | WsEvent::SubscriptionsUpdated {}
@@ -1289,5 +1306,40 @@ mod tests {
             },
         ));
         assert_eq!(state.chat_snapshot(&c1).messages.len(), 2);
+    }
+
+    #[test]
+    fn transitioning_app_state_to_ready_requests_resync() {
+        let mut state = StoreState::new(CacheConfig::default());
+
+        let init = state.apply_ws_event(WsEvent::AppStateUpdated {
+            app_state: AppState {
+                state: SetupState::Initializing,
+                matrix: None,
+                verification: None,
+            },
+        });
+        assert!(init.inbox_changed);
+        assert!(!init.resync_needed);
+
+        let ready = state.apply_ws_event(WsEvent::AppStateUpdated {
+            app_state: AppState {
+                state: SetupState::Ready,
+                matrix: None,
+                verification: None,
+            },
+        });
+        assert!(ready.inbox_changed);
+        assert!(ready.resync_needed);
+
+        // Subsequent Ready updates do not trigger another resync.
+        let ready_again = state.apply_ws_event(WsEvent::AppStateUpdated {
+            app_state: AppState {
+                state: SetupState::Ready,
+                matrix: None,
+                verification: None,
+            },
+        });
+        assert!(!ready_again.resync_needed);
     }
 }

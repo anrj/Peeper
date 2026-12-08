@@ -518,6 +518,9 @@ impl Driver {
                 if effects.inbox_changed {
                     self.publish_inbox();
                 }
+                if effects.resync_needed {
+                    self.start_resync();
+                }
                 for chat_id in effects.changed_chats {
                     self.publish_chat(&chat_id);
                 }

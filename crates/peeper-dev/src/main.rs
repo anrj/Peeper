@@ -622,8 +622,12 @@ async fn run_inbox_store(
 }
 
 fn print_inbox_snapshot(snap: &InboxSnapshot) {
+    let app = snap
+        .app_state
+        .as_ref()
+        .map_or("None".to_owned(), |s| format!("{:?}", s.state));
     println!(
-        "\n--- inbox: badge={} chats={} conn={:?} syncing={} ---",
+        "\n--- inbox: badge={} chats={} conn={:?} app={app} syncing={} ---",
         snap.total_unread,
         snap.chats.len(),
         snap.connection,
